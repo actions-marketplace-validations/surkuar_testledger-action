@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Weekly, so a change on the engine's main that would break this action shows up before a release.
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  action:
+    name: Action (engine ${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # default: the testledger-version default in action.yml (what Marketplace users get).
+        # main: the engine's main branch (what the next release will ship).
+        engine: [default, main]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the engine ref
+        id: engine
+        run: |
+          if [ "${{ matrix.engine }}" = "default" ]; then
+            ref=$(sed -n '/^  testledger-version:/,/default:/p' action.yml | sed -n 's/.*default: "\(.*\)"/\1/p')
+          else
+            ref=main
+          fi
+          test -n "$ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Engine ref: $ref"
+
+      # The demo generator lives in the engine repo; use the same ref the action installs.
+      - uses: actions/checkout@v7
+        with:
+          repository: surkuar/testledger
+          ref: ${{ steps.engine.outputs.ref }}
+          path: engine
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Generate the demo estate
+        run: |
+          python engine/examples/generate_demo.py demo-estate
+          # The action runs from the workspace root, where git_repo "." would be this repository.
+          sed 's#^  git_repo: "."#  git_repo: "demo-estate"#' demo-estate/testledger.yml > action-test.yml
+          grep -q 'git_repo: "demo-estate"' action-test.yml
+
+      - name: Run the action from this checkout
+        id: ledger
+        uses: ./
+        with:
+          testledger-version: ${{ steps.engine.outputs.ref }}
+          config: action-test.yml
+          reports: demo-estate
+          mutation-report: demo-estate/mutation.json
+          out: action-out
+          comment-on-pr: "false"
+
+      - name: Check the action's outputs and files
+        env:
+          NET_USD: ${{ steps.ledger.outputs.net-usd }}
+          SUMMARY_PATH: ${{ steps.ledger.outputs.summary-path }}
+          ENGINE_REF: ${{ steps.engine.outputs.ref }}
+        run: |
+          echo "net-usd=$NET_USD summary-path=$SUMMARY_PATH"
+          python -c "import os; float(os.environ['NET_USD'])"
+          test "$SUMMARY_PATH" = "action-out/summary.json"
+          test -s "$SUMMARY_PATH"
+          test -s action-out/memo.md
+          test -s action-out/pr-comment.md
+          grep -q '^### 📒 TestLedger' action-out/pr-comment.md
+          # For a release tag, the installed engine must be that version.
+          installed=$(python -c "import testledger; print(testledger.__version__)")
+          echo "Installed engine: $installed"
+          case "$ENGINE_REF" in
+            v[0-9]*) test "$installed" = "${ENGINE_REF#v}" ;;
+          esac
